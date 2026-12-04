@@ -8,13 +8,17 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 <!-- insertion marker -->
 ## Unreleased
 
-<small>[Compare with latest](https://github.com/AllenNeuralDynamics/aind-session/compare/v0.3.26...HEAD)</small>
+<small>[Compare with latest](https://github.com/AllenNeuralDynamics/aind-session/compare/v0.3.27...HEAD)</small>
+
+<!-- insertion marker -->
+## [v0.3.27](https://github.com/AllenNeuralDynamics/aind-session/releases/tag/v0.3.27) - 2026-10-15
+
+<small>[Compare with v0.3.26](https://github.com/AllenNeuralDynamics/aind-session/compare/v0.3.26...v0.3.27)</small>
 
 ### Removed
 
 - Remove redundant retry tests ([61d6b72](https://github.com/AllenNeuralDynamics/aind-session/commit/61d6b727ae453df8d5e4e83fb62c3a98bf054aaa) by copilot-swe-agent[bot]).
 
-<!-- insertion marker -->
 ## [v0.3.26](https://github.com/AllenNeuralDynamics/aind-session/releases/tag/v0.3.26) - 2026-07-22
 
 <small>[Compare with v0.3.25](https://github.com/AllenNeuralDynamics/aind-session/compare/v0.3.25...v0.3.26)</small>

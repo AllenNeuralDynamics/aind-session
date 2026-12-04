@@ -1043,9 +1043,9 @@ class EcephysExtension(aind_session.extension.ExtensionBaseClass):
             if "processing_pipeline" in processing:
                 data_processes = processing["processing_pipeline"]["data_processes"]
             else:
-                assert "data_processes" in processing, (
-                    f"Fix method of getting sorter name: 'data_processes' not in processing.json for {sorted_data_asset_id=}"
-                )
+                assert (
+                    "data_processes" in processing
+                ), f"Fix method of getting sorter name: 'data_processes' not in processing.json for {sorted_data_asset_id=}"
                 data_processes = processing["data_processes"]
             for data_process in _iter_processing_data_processes(data_processes):
                 if not _is_spike_sorting_data_process(data_process):
@@ -1098,15 +1098,15 @@ class EcephysExtension(aind_session.extension.ExtensionBaseClass):
             if '"sorter_name":' not in params_text:
                 raise KeyError(f"No 'sorter_name' key found in {params_path.name}")
             params: dict = json.loads(params_text)
-            assert params, (
-                f"Fix method of getting sorter name: {params=} for {sorted_data_asset_id=}"
-            )
-            assert "spikesorting" in params, (
-                f"Fix method of getting sorter name: 'spikesorting' not in {params_path.name} for {sorted_data_asset_id=}"
-            )
-            assert "sorter_name" in params["spikesorting"], (
-                f"Fix method of getting sorter name: 'sorter_name' not in 'spikesorting' in {params_path.name} for {sorted_data_asset_id=}"
-            )
+            assert (
+                params
+            ), f"Fix method of getting sorter name: {params=} for {sorted_data_asset_id=}"
+            assert (
+                "spikesorting" in params
+            ), f"Fix method of getting sorter name: 'spikesorting' not in {params_path.name} for {sorted_data_asset_id=}"
+            assert (
+                "sorter_name" in params["spikesorting"]
+            ), f"Fix method of getting sorter name: 'sorter_name' not in 'spikesorting' in {params_path.name} for {sorted_data_asset_id=}"
             sorter_name = params["spikesorting"]["sorter_name"]
             logger.debug(f"Found sorter_name key in params.json: {sorter_name}")
             return sorter_name
