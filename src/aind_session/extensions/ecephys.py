@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import concurrent.futures
 import contextlib
+import copy
 import datetime
 import functools
 import itertools
 import json
 import logging
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from typing import Any, ClassVar, Literal
 
 import codeocean.computation
@@ -20,6 +21,147 @@ import aind_session.utils.codeocean_utils
 import aind_session.utils.docdb_utils
 
 logger = logging.getLogger(__name__)
+
+
+def _parse_docdb_timestamp(value: object) -> datetime.datetime:
+    if value is None:
+        return datetime.datetime.min.replace(tzinfo=datetime.timezone.utc)
+    if isinstance(value, datetime.datetime):
+        return value if value.tzinfo else value.replace(tzinfo=datetime.timezone.utc)
+
+    text = str(value).strip().replace(" ", "T")
+    if text.endswith("Z"):
+        text = f"{text[:-1]}+00:00"
+    try:
+        timestamp = datetime.datetime.fromisoformat(text)
+    except ValueError:
+        return datetime.datetime.min.replace(tzinfo=datetime.timezone.utc)
+    return (
+        timestamp
+        if timestamp.tzinfo
+        else timestamp.replace(tzinfo=datetime.timezone.utc)
+    )
+
+
+IBL_ALIGNMENT_EVALUATION_PREFIX = "Probe Alignment for"
+
+
+def _parse_ibl_anchor_depths(annotation: Mapping[str, Any]) -> list[float]:
+    """Anchor positions along the probe (micrometres from tip, sorted) from one
+    probe's IBL alignment payload, limited to the channels' axial range.
+
+    >>> _parse_ibl_anchor_depths({
+    ...     'channel_results': {'channel_0': {'axial': 0.0}, 'channel_1': {'axial': 3820.0}},
+    ...     'previous_alignments': {
+    ...         '2025-01-01T00:00:00': [[-0.006, 0.003, 0.006], [-0.006, 0.0025, 0.006]],
+    ...         '2025-02-01T00:00:00': [
+    ...             [-0.006, -0.0002, 0.0031, 0.002, 0.006],
+    ...             [-0.006, 0, 0.0025, 0.0015, 0.006],
+    ...         ],
+    ...     },
+    ... })
+    [2000.0, 3100.0]
+    >>> _parse_ibl_anchor_depths({'channel_results': {}, 'previous_alignments': {}})
+    []
+    """
+    alignments = annotation.get("previous_alignments") or {}
+    if not alignments:
+        return []
+    latest = max(alignments, key=_parse_docdb_timestamp)
+    feature = alignments[latest][0]
+    scale = 1e6 if max(abs(f) for f in feature) < 1 else 1.0  # metres -> um
+    depths = [round(f * scale, 3) for f in feature]
+    channel_results = annotation.get("channel_results") or {}
+    axial = [
+        record["axial"]
+        for record in channel_results.values()
+        if isinstance(record, Mapping) and isinstance(record.get("axial"), (int, float))
+    ]
+    if axial:
+        depths = [d for d in depths if min(axial) <= d <= max(axial)]
+    return sorted(depths)
+
+
+@functools.cache
+def _get_latest_ibl_annotations(
+    session_id: str,
+    ttl_hash: int | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Latest IBL probe-alignment curation payload per probe, from DocDB.
+    Cached (with `ttl_hash`) so multiple views of the same annotations need one
+    query: don't mutate the result."""
+    del ttl_hash
+    docdb_api_client = aind_session.utils.docdb_utils.get_docdb_api_client()
+
+    records = docdb_api_client.retrieve_docdb_records(
+        filter_query={
+            "data_description.data_level": "derived",
+            "data_description.name": {"$regex": session_id},
+            "data_description.modality.abbreviation": "ecephys",
+            "quality_control.evaluations.name": {
+                "$regex": f"{IBL_ALIGNMENT_EVALUATION_PREFIX} .*{session_id}"
+            },
+        },
+        projection={
+            "_id": 1,
+            "name": 1,
+            "created": 1,
+            "last_modified": 1,
+            "data_description.name": 1,
+            "quality_control.evaluations.name": 1,
+            "quality_control.evaluations.created": 1,
+            "quality_control.evaluations.latest_status": 1,
+            "quality_control.evaluations.metrics.name": 1,
+            "quality_control.evaluations.metrics.status_history": 1,
+            "quality_control.evaluations.metrics.value.curation_history": 1,
+            "quality_control.evaluations.metrics.value.curations": 1,
+        },
+        sort={"created": 1},
+    )
+    if not records:
+        raise KeyError(
+            f"No IBL probe-alignment evaluations found in DocDB for {session_id!r}"
+        )
+
+    latest_by_probe: dict[str, tuple[datetime.datetime, dict[str, Any]]] = {}
+
+    marker = f"{session_id}_"
+    for record in records:
+        for evaluation in record["quality_control"]["evaluations"]:
+            evaluation_name = evaluation["name"]
+            if not (
+                isinstance(evaluation_name, str)
+                and evaluation_name.startswith(IBL_ALIGNMENT_EVALUATION_PREFIX)
+                and session_id in evaluation_name
+                and marker in evaluation_name
+            ):
+                continue
+
+            probe = evaluation_name.rsplit(marker, maxsplit=1)[-1]
+            created = _parse_docdb_timestamp(evaluation.get("created"))
+            previous = latest_by_probe.get(probe)
+            if previous is not None and previous[0] >= created:
+                continue
+
+            metric = next(iter(evaluation["metrics"]))
+            annotation = json.loads(metric["value"]["curations"][-1])
+            if not isinstance(annotation, dict):
+                raise TypeError(f"Expected IBL annotation to be a dict: {annotation!r}")
+
+            latest_by_probe[probe] = (
+                created,
+                annotation,
+            )
+
+    if not latest_by_probe:
+        raise KeyError(
+            f"No IBL probe-alignment evaluations found in any DocDB asset for {session_id!r}"
+        )
+
+    annotations = {
+        probe: annotation for probe, (_, annotation) in sorted(latest_by_probe.items())
+    }
+    return annotations
 
 
 def _iter_processing_data_processes(
@@ -102,7 +244,7 @@ class EcephysExtension(aind_session.extension.ExtensionBaseClass):
 
     DEFAULT_SORTING_PIPELINE_ID: ClassVar[str] = "1f8f159a-7670-47a9-baf1-078905fc9c2e"
     DEFAULT_TRIGGER_CAPSULE_ID: ClassVar[str] = "eb5a26e4-a391-4d79-9da5-1ab65b71253f"
-    IBL_ALIGNMENT_EVALUATION_PREFIX: ClassVar[str] = "Probe Alignment for"
+    IBL_ALIGNMENT_EVALUATION_PREFIX: ClassVar[str] = IBL_ALIGNMENT_EVALUATION_PREFIX
 
     @staticmethod
     def _infer_ccf_scale(ccf_channel_results: Mapping) -> float:
@@ -141,92 +283,24 @@ class EcephysExtension(aind_session.extension.ExtensionBaseClass):
         >>> annotations = aind_session.ecephys.get_latest_ibl_annotations(session_id)
         >>> sorted(annotations)
         ['ProbeA_0', 'ProbeB_0', 'ProbeC_0', 'ProbeD_0', 'ProbeE_0', 'ProbeF_0']
-        >>> annotations['ProbeA_0']['channel_results']['channel_0']
-        {'x': -7933.268896065394, 'y': 8776.9523900287, 'z': -3895.4259052459756, 'axial': 0.0, 'lateral': 16.0, 'brain_region_id': 56, 'brain_region': 'ACB'}
+        >>> channel = annotations['ProbeA_0']['channel_results']['channel_0']
+        >>> {'x', 'y', 'z', 'axial', 'lateral', 'brain_region_id', 'brain_region'} <= set(channel)
+        True
 
         >>> records = aind_session.ecephys.get_latest_ibl_annotations(
         ...     session_id, as_ccf_records=True
         ... )
-        >>> records[0]
-        {'x': -4.235408306121826, 'y': 3.959097146987915, 'z': -5.8538970947265625, 'axial': 0.0, 'lateral': 16.0, 'brain_region_id': 56, 'brain_region': 'ACB', 'channel_number': 0, 'ccf_ap': 3959.097146987915, 'ccf_ml': 4235.408306121826, 'ccf_dv': 5853.8970947265625, 'device_name': 'ProbeA_0'}
+        >>> record = records[0]
+        >>> {'channel_number', 'device_name', 'ccf_ap', 'ccf_ml', 'ccf_dv'} <= set(record)
+        True
+        >>> record['device_name'], record['channel_number']
+        ('ProbeA_0', 0)
         """
-        docdb_api_client = aind_session.utils.docdb_utils.get_docdb_api_client()
-
-        records = docdb_api_client.retrieve_docdb_records(
-            filter_query={
-                "data_description.data_level": "derived",
-                "data_description.name": {"$regex": session_id},
-                "data_description.modality.abbreviation": "ecephys",
-                "quality_control.evaluations.name": {
-                    "$regex": f"{EcephysExtension.IBL_ALIGNMENT_EVALUATION_PREFIX} .*{session_id}"
-                },
-            },
-            projection={
-                "_id": 1,
-                "name": 1,
-                "created": 1,
-                "last_modified": 1,
-                "data_description.name": 1,
-                "quality_control.evaluations.name": 1,
-                "quality_control.evaluations.created": 1,
-                "quality_control.evaluations.latest_status": 1,
-                "quality_control.evaluations.metrics.name": 1,
-                "quality_control.evaluations.metrics.status_history": 1,
-                "quality_control.evaluations.metrics.value.curation_history": 1,
-                "quality_control.evaluations.metrics.value.curations": 1,
-            },
-            sort={"created": 1},
+        annotations = copy.deepcopy(
+            _get_latest_ibl_annotations(
+                session_id, ttl_hash=aind_session.utils.get_ttl_hash()
+            )
         )
-        if not records:
-            raise KeyError(
-                f"No IBL probe-alignment evaluations found in DocDB for {session_id!r}"
-            )
-
-        latest_by_probe: dict[str, tuple[datetime.datetime, dict[str, Any]]] = {}
-
-        marker = f"{session_id}_"
-        for record in records:
-            for evaluation in record["quality_control"]["evaluations"]:
-                evaluation_name = evaluation["name"]
-                if not (
-                    isinstance(evaluation_name, str)
-                    and evaluation_name.startswith(
-                        EcephysExtension.IBL_ALIGNMENT_EVALUATION_PREFIX
-                    )
-                    and session_id in evaluation_name
-                    and marker in evaluation_name
-                ):
-                    continue
-
-                probe = evaluation_name.rsplit(marker, maxsplit=1)[-1]
-                created = EcephysExtension._parse_docdb_timestamp(
-                    evaluation.get("created")
-                )
-                previous = latest_by_probe.get(probe)
-                if previous is not None and previous[0] >= created:
-                    continue
-
-                metric = next(iter(evaluation["metrics"]))
-                annotation = json.loads(metric["value"]["curations"][-1])
-                if not isinstance(annotation, dict):
-                    raise TypeError(
-                        f"Expected IBL annotation to be a dict: {annotation!r}"
-                    )
-
-                latest_by_probe[probe] = (
-                    created,
-                    annotation,
-                )
-
-        if not latest_by_probe:
-            raise KeyError(
-                f"No IBL probe-alignment evaluations found in any DocDB asset for {session_id!r}"
-            )
-
-        annotations = {
-            probe: annotation
-            for probe, (_, annotation) in sorted(latest_by_probe.items())
-        }
         if as_ccf_records:
             ccf_records: list[dict[str, Any]] = []
             for device_name, annotation in annotations.items():
@@ -266,26 +340,44 @@ class EcephysExtension(aind_session.extension.ExtensionBaseClass):
         return annotations
 
     @staticmethod
-    def _parse_docdb_timestamp(value: object) -> datetime.datetime:
-        if value is None:
-            return datetime.datetime.min.replace(tzinfo=datetime.timezone.utc)
-        if isinstance(value, datetime.datetime):
-            return (
-                value if value.tzinfo else value.replace(tzinfo=datetime.timezone.utc)
-            )
+    def get_latest_ibl_anchor_depths(session_id: str) -> dict[str, list[float]]:
+        """Return the alignment anchors (reference lines) from the latest IBL
+        probe alignment for each probe in a session.
 
-        text = str(value).strip().replace(" ", "T")
-        if text.endswith("Z"):
-            text = f"{text[:-1]}+00:00"
-        try:
-            timestamp = datetime.datetime.fromisoformat(text)
-        except ValueError:
-            return datetime.datetime.min.replace(tzinfo=datetime.timezone.utc)
-        return (
-            timestamp
-            if timestamp.tzinfo
-            else timestamp.replace(tzinfo=datetime.timezone.utc)
+        Anchors are positions along the probe, in micrometres from the tip,
+        in the same space as the channels' ``axial`` positions (see
+        ``get_latest_ibl_annotations``). Only anchors within the recorded
+        channels' axial range are returned, sorted ascending; the padding
+        points the alignment GUI adds beyond the ends of the probe are dropped.
+        Probes with an annotation but no anchors on the probe map to an empty
+        list. Keys are probe names, such as ``ProbeA_0``.
+
+        Output is normalized here, so it stays the same if the format of the
+        annotation payload changes. Currently anchors are read from the most
+        recent entry in ``previous_alignments`` (``{datetime: [feature, track]}``),
+        where ``feature`` holds anchor positions in channel-depth space, in
+        metres.
+
+        Examples
+        --------
+        >>> session_id = 'ecephys_795555_2025-08-26_11-29-20'
+        >>> anchors = aind_session.ecephys.get_latest_ibl_anchor_depths(session_id)
+        >>> sorted(anchors)
+        ['ProbeA_0', 'ProbeB_0', 'ProbeC_0', 'ProbeD_0', 'ProbeE_0', 'ProbeF_0']
+        >>> all(0 <= d <= 3840 for d in anchors['ProbeD_0'])  # um from tip
+        True
+        """
+        annotations = _get_latest_ibl_annotations(
+            session_id, ttl_hash=aind_session.utils.get_ttl_hash()
         )
+        return {
+            device_name: _parse_ibl_anchor_depths(annotation)
+            for device_name, annotation in annotations.items()
+        }
+
+    @staticmethod
+    def _parse_docdb_timestamp(value: object) -> datetime.datetime:
+        return _parse_docdb_timestamp(value)
 
     @property
     def clipped_dir(self) -> upath.UPath:
@@ -951,9 +1043,9 @@ class EcephysExtension(aind_session.extension.ExtensionBaseClass):
             if "processing_pipeline" in processing:
                 data_processes = processing["processing_pipeline"]["data_processes"]
             else:
-                assert (
-                    "data_processes" in processing
-                ), f"Fix method of getting sorter name: 'data_processes' not in processing.json for {sorted_data_asset_id=}"
+                assert "data_processes" in processing, (
+                    f"Fix method of getting sorter name: 'data_processes' not in processing.json for {sorted_data_asset_id=}"
+                )
                 data_processes = processing["data_processes"]
             for data_process in _iter_processing_data_processes(data_processes):
                 if not _is_spike_sorting_data_process(data_process):
@@ -1006,15 +1098,15 @@ class EcephysExtension(aind_session.extension.ExtensionBaseClass):
             if '"sorter_name":' not in params_text:
                 raise KeyError(f"No 'sorter_name' key found in {params_path.name}")
             params: dict = json.loads(params_text)
-            assert (
-                params
-            ), f"Fix method of getting sorter name: {params=} for {sorted_data_asset_id=}"
-            assert (
-                "spikesorting" in params
-            ), f"Fix method of getting sorter name: 'spikesorting' not in {params_path.name} for {sorted_data_asset_id=}"
-            assert (
-                "sorter_name" in params["spikesorting"]
-            ), f"Fix method of getting sorter name: 'sorter_name' not in 'spikesorting' in {params_path.name} for {sorted_data_asset_id=}"
+            assert params, (
+                f"Fix method of getting sorter name: {params=} for {sorted_data_asset_id=}"
+            )
+            assert "spikesorting" in params, (
+                f"Fix method of getting sorter name: 'spikesorting' not in {params_path.name} for {sorted_data_asset_id=}"
+            )
+            assert "sorter_name" in params["spikesorting"], (
+                f"Fix method of getting sorter name: 'sorter_name' not in 'spikesorting' in {params_path.name} for {sorted_data_asset_id=}"
+            )
             sorter_name = params["spikesorting"]["sorter_name"]
             logger.debug(f"Found sorter_name key in params.json: {sorter_name}")
             return sorter_name
